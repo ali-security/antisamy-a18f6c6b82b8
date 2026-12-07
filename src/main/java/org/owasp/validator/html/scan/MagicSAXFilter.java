@@ -69,6 +69,7 @@ public class MagicSAXFilter extends DefaultFilter implements XMLDocumentFilter {
 	private boolean isNofollowAnchors;
 	private boolean isValidateParamAsEmbed;
 	private boolean inCdata = false;
+	private int rawTextDepth = 0;
     // From policy
     private boolean preserveComments;
     private int maxInputSize;
@@ -91,6 +92,7 @@ public class MagicSAXFilter extends DefaultFilter implements XMLDocumentFilter {
         cssAttributes = null;
         cssScanner = null;
         inCdata = false;
+        rawTextDepth = 0;
 
     }
 
@@ -116,19 +118,43 @@ public class MagicSAXFilter extends DefaultFilter implements XMLDocumentFilter {
 
     private static final Pattern conditionalDirectives =
             Pattern.compile("<?!?\\[\\s*(?:end)?if[^]]*\\]>?");
+    /*
+     * Elements whose content browsers read as raw text, where a comment is
+     * just text that may close the element and expose the rest as markup.
+     */
+    private static final Set<String> rawTextElements = new HashSet<String>(Arrays.asList(
+            "script", "style", "title", "textarea", "xmp", "iframe", "noembed", "noframes", "noscript", "plaintext"));
 
     public void comment(XMLString text, Augmentations augs) throws XNIException {
 
-		if (preserveComments) {
+		if (preserveComments && rawTextDepth == 0) {
 			String value = text.toString();
 			// Strip conditional directives regardless of the
 			// PRESERVE_COMMENTS setting.
 			if (value != null) {
                 value = conditionalDirectives.matcher(value).replaceAll("");
+                value = cutAtBrowserCommentEnd(value);
 				super.comment(new XMLString(value.toCharArray(), 0, value.length()), augs);
 			}
 		}
 	}
+
+    /*
+     * Browsers end a comment as soon as it reads "<!-->", "<!--->", "-->"
+     * or "--!>", so the comment value is cut where a browser would end it,
+     * keeping the rest of it from being read as markup.
+     */
+    private static String cutAtBrowserCommentEnd(String value) {
+        if (value.startsWith(">") || value.startsWith("->")) {
+            return "";
+        }
+        for (int i = value.indexOf("--"); i >= 0; i = value.indexOf("--", i + 1)) {
+            if (value.startsWith(">", i + 2) || value.startsWith("!>", i + 2)) {
+                return value.substring(0, i);
+            }
+        }
+        return value;
+    }
 
 	public void doctypeDecl(String root, String publicId, String systemId, Augmentations augs) throws XNIException {
 		// user supplied doctypes are ignored
@@ -148,6 +174,9 @@ public class MagicSAXFilter extends DefaultFilter implements XMLDocumentFilter {
     }
 
 	public void endElement(QName element, Augmentations augs) throws XNIException {
+        if (rawTextDepth > 0 && rawTextElements.contains(element.localpart.toLowerCase())) {
+            rawTextDepth--;
+        }
         Ops topOp = peekTop();
         if (Ops.REMOVE == topOp) {
 			// content is removed altogether
@@ -233,6 +262,11 @@ public class MagicSAXFilter extends DefaultFilter implements XMLDocumentFilter {
 		// see if we have a policy for this tag.
         String tagNameLowerCase = element.localpart.toLowerCase();
         Tag tag = policy.getTagByLowercaseName(tagNameLowerCase);
+
+        if (rawTextElements.contains(tagNameLowerCase)) {
+            // comments are not parsed by browsers until this element ends
+            rawTextDepth++;
+        }
 
 		/*
 		 * Handle the automatic translation of <param> to nested <embed> for IE.
